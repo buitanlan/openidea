@@ -4,7 +4,7 @@
  * picking a color writes it the way the server presents it (`textDocument/colorPresentation`).
  */
 import { RangeSet, StateEffect, StateField, type EditorState, type Extension } from "@codemirror/state";
-import { ViewPlugin, type ViewUpdate } from "@codemirror/view";
+import { Decoration, ViewPlugin, WidgetType, type EditorView, type ViewUpdate } from "@codemirror/view";
 import {
   offsetsToRange,
   rangeToOffsets,
@@ -62,10 +62,58 @@ export function serverOnlyColors(state: EditorState, language: string, list: Doc
   });
 }
 
+/** LSP colors in markup sit next to their utility, not in a shared gutter row. */
+class InlineColorSwatch extends WidgetType {
+  constructor(readonly marker: ProviderSwatch<DocumentColor>) {
+    super();
+  }
+  override eq(other: WidgetType) {
+    return other instanceof InlineColorSwatch && this.marker.eq(other.marker);
+  }
+  override toDOM() {
+    const element = this.marker.toDOM();
+    element.classList.add("cm-inline-color-preview");
+    element.style.display = "inline-block";
+    element.style.verticalAlign = "middle";
+    element.style.margin = "0 3px 0 0";
+    element.style.padding = "0";
+    return element;
+  }
+  override ignoreEvent() {
+    return true;
+  }
+}
+
+function inlineColors(view: EditorView, ctx: EditorDocContext) {
+  if (!colorsShown(view.state)) return Decoration.none;
+  return Decoration.set(
+    view.state.field(colors).map((c) =>
+      Decoration.widget({
+        widget: new InlineColorSwatch(new ProviderSwatch(`lsp:${c.server}`, c, view, async (chosen) => {
+          const list = await call(commands.lspColorPresentations(ctx.doc, chosen));
+          return list.map((p) => ({ label: p.label, changes: textEditsToChanges(view.state.doc, p.edits) }));
+        })),
+        side: -1,
+      }).range(rangeToOffsets(view.state.doc, c.range).from),
+    ),
+    true,
+  );
+}
+
 export function lspColorPreview(ctx: EditorDocContext): Extension {
   if (ctx.doc < 0) return [];
+  const inline = ["html", "angular", "javascript", "typescript", "jsx", "tsx", "vue", "svelte"].includes(ctx.language);
   return [
     colors,
+    ...(inline ? [ViewPlugin.define((view) => ({
+      decorations: inlineColors(view, ctx),
+      update(u: ViewUpdate) {
+        if (u.docChanged || u.startState.field(colors) !== u.state.field(colors) ||
+            u.startState.field(localAppearanceField, false) !== u.state.field(localAppearanceField, false) ||
+            u.startState.readOnly !== u.state.readOnly)
+          this.decorations = inlineColors(u.view, ctx);
+      },
+    }), { decorations: (plugin) => plugin.decorations })] : [
     colorGutter,
     colorMarkers.of((view) =>
       gutterIconsOn(view.state, "colors")
@@ -86,6 +134,7 @@ export function lspColorPreview(ctx: EditorDocContext): Extension {
           )
         : RangeSet.empty,
     ),
+    ]),
     ViewPlugin.define(
       (view) =>
         new (class {
